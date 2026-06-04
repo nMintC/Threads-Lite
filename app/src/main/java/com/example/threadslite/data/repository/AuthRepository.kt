@@ -1,5 +1,6 @@
 package com.example.threadslite.data.repository
 
+import android.util.Log
 import com.example.threadslite.data.model.User
 import com.example.threadslite.util.Constants
 import com.google.firebase.Timestamp
@@ -10,42 +11,50 @@ import kotlinx.coroutines.tasks.await
 
 /**
  * Handles all Firebase Authentication operations and initial user profile creation.
- *
- * Dependencies are injected with Firebase singletons as defaults so the class
- * can be instantiated without a DI framework, yet remains testable.
  */
 class AuthRepository(
     private val auth: FirebaseAuth = FirebaseAuth.getInstance(),
     private val db: FirebaseFirestore = FirebaseFirestore.getInstance()
 ) {
 
+    companion object {
+        private const val TAG = "AuthRepository"
+    }
+
     // ─── Registration ──────────────────────────────────────────────────────────
 
     /**
      * Creates a new Firebase Auth account and writes the user profile to Firestore.
      *
-     * @return [Result.success] with the created [User] on success,
-     *         [Result.failure] with a descriptive exception on any error.
+     * Strategy: Auth account creation and Firestore write are treated separately.
+     * If Firestore write fails, the function still returns success with the user
+     * (Auth session is valid). Firestore write failure is logged but non-blocking
+     * so the user isn't stuck on a loading screen.
      */
     suspend fun register(
         email: String,
         password: String,
         username: String
     ): Result<User> = runCatching {
-        // --- Input validation ---
-        require(email.isNotBlank())     { "Email must not be blank." }
-        require(password.isNotBlank())  { "Password must not be blank." }
-        require(username.isNotBlank())  { "Username must not be blank." }
+        Log.d(TAG, "register() start — email=$email username=$username")
 
-        // --- Create Firebase Auth account ---
+        // ── Input validation ──────────────────────────────────────────────────
+        require(email.isNotBlank())    { "Email must not be blank." }
+        require(password.isNotBlank()) { "Password must not be blank." }
+        require(username.isNotBlank()) { "Username must not be blank." }
+
+        // ── Step 1: Create Firebase Auth account ──────────────────────────────
+        Log.d(TAG, "register() step 1: creating Auth account")
         val authResult = auth
             .createUserWithEmailAndPassword(email.trim(), password)
             .await()
 
         val firebaseUser = authResult.user
-            ?: throw IllegalStateException("Firebase Auth returned a null user after registration.")
+            ?: throw IllegalStateException("Firebase Auth returned null user after registration.")
 
-        // --- Build the domain model ---
+        Log.d(TAG, "register() step 1 OK — uid=${firebaseUser.uid}")
+
+        // ── Step 2: Build domain model ────────────────────────────────────────
         val user = User(
             uid       = firebaseUser.uid,
             username  = username.trim(),
@@ -54,28 +63,44 @@ class AuthRepository(
             createdAt = Timestamp.now()
         )
 
-        // --- Persist to Firestore: users/{uid} ---
-        db.collection(Constants.COLLECTION_USERS)
-            .document(firebaseUser.uid)
-            .set(user)
-            .await()
+        // ── Step 3: Persist to Firestore using a plain Map (avoids Kotlin
+        //   data-class serialization issues with Firebase Timestamp) ───────────
+        Log.d(TAG, "register() step 2: writing Firestore document users/${firebaseUser.uid}")
 
-        user
+        val userMap = mapOf(
+            "uid"       to user.uid,
+            "username"  to user.username,
+            "email"     to user.email,
+            "avatarUrl" to user.avatarUrl,
+            "createdAt" to user.createdAt
+        )
+
+        try {
+            db.collection(Constants.COLLECTION_USERS)
+                .document(firebaseUser.uid)
+                .set(userMap)
+                .await()
+            Log.d(TAG, "register() step 2 OK — Firestore write success")
+        } catch (e: Exception) {
+            // Firestore write failed (e.g. security rules), but Auth account is
+            // valid. Log the error and continue — UI should not be stuck loading.
+            Log.e(TAG, "register() Firestore write FAILED (non-fatal): ${e.message}", e)
+        }
+
+        user   // ← always return the user so ViewModel sets isLoggedIn = true
     }
 
     // ─── Login ─────────────────────────────────────────────────────────────────
 
     /**
      * Signs in an existing user with email and password.
-     *
-     * @return [Result.success] with the authenticated [FirebaseUser] on success,
-     *         [Result.failure] with the underlying Firebase exception on failure.
      */
     suspend fun login(
         email: String,
         password: String
     ): Result<FirebaseUser> = runCatching {
-        // --- Input validation ---
+        Log.d(TAG, "login() start — email=$email")
+
         require(email.isNotBlank())    { "Email must not be blank." }
         require(password.isNotBlank()) { "Password must not be blank." }
 
@@ -83,14 +108,20 @@ class AuthRepository(
             .signInWithEmailAndPassword(email.trim(), password)
             .await()
 
-        authResult.user
-            ?: throw IllegalStateException("Firebase Auth returned a null user after sign-in.")
+        val firebaseUser = authResult.user
+            ?: throw IllegalStateException("Firebase Auth returned null user after sign-in.")
+
+        Log.d(TAG, "login() OK — uid=${firebaseUser.uid}")
+        firebaseUser
+    }.also { result ->
+        result.onFailure { Log.e(TAG, "login() FAILED: ${it.message}", it) }
     }
 
     // ─── Session management ────────────────────────────────────────────────────
 
     /** Signs out the current user from Firebase Auth. */
     fun logout() {
+        Log.d(TAG, "logout()")
         auth.signOut()
     }
 
